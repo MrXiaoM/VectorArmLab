@@ -1,0 +1,25 @@
+name: VectorArmLab
+version: '${version}'
+main: top.mrxiaom.hologram.vector.armlab.VectorArmLab
+api-version: '1.21'
+authors:
+  - MrXiaoM
+folia-supported: true
+depend:
+  - VectorDisplays
+  - packetevents
+softdepend:
+  - SkinsRestorer
+commands:
+  vectorarmlab:
+    description: 第一人称手臂与双手道具演示
+    aliases:
+      - varm
+    usage: /<command> help
+permissions:
+  vectorarmlab.use:
+    description: 使用手臂预览命令并领取演示道具
+    default: op
+  vectorarmlab.reload:
+    description: 重载 VectorArmLab 配置
+    default: op

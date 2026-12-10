@@ -1,0 +1,9 @@
+{
+  "pack": {
+    "description": "VectorArmLab 第一人称手臂示例",
+    "pack_format": 46,
+    "supported_formats": [46, 64],
+    "min_format": [46, 0],
+    "max_format": [104, 0]
+  }
+}

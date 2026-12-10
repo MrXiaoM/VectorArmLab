@@ -1,0 +1,4 @@
+# 玩家加入时预取展示臂皮肤。可选 skinsrestorer 或 mojang。
+# 修改后运行 /varm reload；只对之后加入的玩家生效，不重下载当前玩家的皮肤。
+# 未启用 SkinsRestorer 时自动使用 Mojang。下载完成前或下载失败时使用内置 Steve 手臂。
+skin-source: skinsrestorer
