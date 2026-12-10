@@ -4,6 +4,8 @@
 
 GPT-6.2-Sol 主要参与此示例插件的开发。
 
+<img width="856" height="512" alt="步枪演示" src="https://github.com/user-attachments/assets/c7a1c3aa-799d-400a-92e3-8955d79a78cd" />
+
 ## 构建与安装
 
 1. 使用 JDK 25 执行 `./gradlew build`，构建后插件 JAR 位于 `build/libs/`。
