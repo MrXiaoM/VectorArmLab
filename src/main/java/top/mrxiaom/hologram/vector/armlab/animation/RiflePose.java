@@ -1,6 +1,7 @@
 package top.mrxiaom.hologram.vector.armlab.animation;
 
 import com.github.retrooper.packetevents.util.Quaternion4f;
+import org.joml.Matrix3f;
 import org.joml.Quaternionf;
 import org.joml.Vector3f;
 import top.mrxiaom.hologram.vector.armlab.skin.ArmPixels;
@@ -175,7 +176,13 @@ public record RiflePose(ArmPose primary, ArmPose support, ArmPose body, ArmPose 
     private static ArmPose arm(Vector3f wrist, Vector3f shoulderGuide, float twist, float eyeScale) {
         // 原皮肤的肩端为模型 +Y；保持臂长，用腕点与肩方向确定握姿。
         var axis = shoulderGuide.sub(wrist).normalize();
-        var q = new Quaternionf().rotationTo(new Vector3f(0, 1, 0), axis).rotateY(rad(twist));
+        // ItemDisplay 绕 Y 转半圈后，皮肤内侧对应右臂 -X、左臂 +X。
+        // 用屏幕横轴在手臂截面上的投影定滚转零点，避免肩端朝下时内外侧翻转。
+        var right = new Vector3f(1, 0, 0).fma(-axis.x, axis);
+        if (right.lengthSquared() < 1e-6f) right.set(0, 0, 1).fma(-axis.z, axis);
+        right.normalize();
+        var back = new Vector3f(right).cross(axis);
+        var q = new Quaternionf().setFromNormalized(new Matrix3f(right, axis, back)).rotateY(rad(twist));
         return part(new Vector3f(wrist).fma(HALF_ARM, axis), q, eyeScale);
     }
 
