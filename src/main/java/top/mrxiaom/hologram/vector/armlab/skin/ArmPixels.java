@@ -4,8 +4,8 @@ import java.awt.image.BufferedImage;
 import java.util.ArrayList;
 import java.util.List;
 
-/** 一只手臂的 RGB 色表；构建顺序与资源包的 tintindex 相同。 */
-public record ArmPixels(Model model, List<Integer> colors) {
+/** 一只手臂的底层 RGB 和袖层 ARGB；顺序与资源包的 tintindex 相同。 */
+public record ArmPixels(Model model, List<Integer> baseRgb, List<Integer> sleeveArgb) {
     public enum Side { RIGHT, LEFT }
 
     public enum Model {
@@ -28,10 +28,19 @@ public record ArmPixels(Model model, List<Integer> colors) {
         }
     }
 
+    public ArmPixels(Model model, List<Integer> baseRgb) {
+        this(model, baseRgb, List.of());
+    }
+
     public ArmPixels {
-        colors = List.copyOf(colors);
-        if (colors.size() != model.colorCount()) {
+        baseRgb = List.copyOf(baseRgb);
+        sleeveArgb = List.copyOf(sleeveArgb);
+        int count = model.colorCount();
+        if (baseRgb.size() != count || (!sleeveArgb.isEmpty() && sleeveArgb.size() != count)) {
             throw new IllegalArgumentException("手臂颜色数与模型不符");
+        }
+        if (sleeveArgb.stream().allMatch(argb -> (argb >>> 24) == 0)) {
+            sleeveArgb = List.of();
         }
     }
 
@@ -53,7 +62,8 @@ public record ArmPixels(Model model, List<Integer> colors) {
         Model model = slim && !legacy ? Model.SLIM : Model.CLASSIC;
         int baseU = right ? 40 : 32, baseV = right ? 16 : 48;
         int sleeveU = right ? 40 : 48, sleeveV = right ? 32 : 48;
-        List<Integer> colors = new ArrayList<>(model.colorCount());
+        List<Integer> base = new ArrayList<>(model.colorCount());
+        List<Integer> sleeve = new ArrayList<>(legacy ? 0 : model.colorCount());
         List<Face> faces = faces(model.width);
         for (int i = 0; i < faces.size(); i++) {
             // 旧皮肤由右臂逐面水平翻转，WEST／EAST 还要互换。
@@ -62,29 +72,63 @@ public record ArmPixels(Model model, List<Integer> colors) {
                 for (int x = 0; x < face.width; x++) {
                     int u = face.u + (mirror ? face.width - 1 - x : x);
                     int v = face.v + y;
-                    int base = image.getRGB(baseU + u, baseV + v);
-                    int outer = legacy ? 0 : image.getRGB(sleeveU + u, sleeveV + v);
-                    colors.add(flatten(base, outer));
+                    base.add(image.getRGB(baseU + u, baseV + v) & 0xffffff);
+                    if (!legacy) {
+                        int outer = image.getRGB(sleeveU + u, sleeveV + v);
+                        sleeve.add((outer >>> 24) == 0 ? 0 : outer);
+                    }
                 }
             }
         }
-        return new ArmPixels(model, colors);
+        return new ArmPixels(model, base, sleeve);
+    }
+
+    private static final int SLEEVE_ALPHA_MIN = 128;
+    private static final ItemColors EMPTY_ITEM = new ItemColors(List.of(), List.of());
+
+    /** 颜色先放半壳，主展示再附底层。没有半壳的副展示不发任何颜色。 */
+    public record ItemColors(List<Boolean> flags, List<Integer> colors) { }
+
+    public ItemColors itemColors(boolean rotated) {
+        if (sleeveArgb.isEmpty()) return rotated ? EMPTY_ITEM : new ItemColors(List.of(), baseRgb);
+
+        int count = model.colorCount();
+        int half = count / 2;
+        var flags = new ArrayList<Boolean>(half + 2);
+        var colors = new ArrayList<Integer>(rotated ? half : half + count);
+        flags.add(!rotated); // 绘制底层
+        flags.add(true);     // 使用共享半壳；旧插件没有 flags[1]，继续走单层分支。
+        boolean visible = false;
+        for (int i = 0; i < half; i++) {
+            int argb = sleeveArgb.get(sleeveIndex(i, rotated));
+            boolean draw = (argb >>> 24) >= SLEEVE_ALPHA_MIN;
+            flags.add(draw);
+            colors.add(draw ? argb & 0xffffff : 0);
+            visible |= draw;
+        }
+        if (!visible) return rotated ? EMPTY_ITEM : new ItemColors(List.of(), baseRgb);
+        if (!rotated) colors.addAll(baseRgb);
+        return new ItemColors(List.copyOf(flags), List.copyOf(colors));
+    }
+
+    // 生成器按原 tintindex 保留模型的 west、north 和两端靠 north 的半面。
+    // 皮肤 UV 顺序中对应 WEST、SOUTH；绕模型中心转 180° 后取对侧，端面逐像素反序。
+    private int sleeveIndex(int slot, boolean rotated) {
+        int wideSide = 4 * 12;
+        int narrowSide = model.width * 12;
+        int sidePair = wideSide + narrowSide;
+        if (slot < wideSide) return rotated ? sidePair + slot : slot;
+        if (slot < sidePair) return rotated ? slot : sidePair + slot;
+
+        int halfEnd = 2 * model.width;
+        int endSlot = slot - sidePair;
+        int start = 2 * sidePair + endSlot / halfEnd * (2 * halfEnd);
+        int index = endSlot % halfEnd;
+        return start + (rotated ? 2 * halfEnd - 1 - index : index);
     }
 
     static boolean validSize(int width, int height) {
         return width == 64 && (height == 32 || height == 64);
-    }
-
-    private static int flatten(int base, int outer) {
-        int alpha = outer >>> 24;
-        if (alpha == 0) return base & 0xffffff;
-        if (alpha == 255) return outer & 0xffffff;
-        int result = 0;
-        for (int shift = 0; shift < 24; shift += 8) {
-            int a = (base >>> shift) & 255, b = (outer >>> shift) & 255;
-            result |= ((a * (255 - alpha) + b * alpha + 127) / 255) << shift;
-        }
-        return result;
     }
 
     public static ArmPixels pattern(Model model, Side side) {
