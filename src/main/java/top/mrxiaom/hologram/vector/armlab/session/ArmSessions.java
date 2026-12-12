@@ -2,143 +2,116 @@ package top.mrxiaom.hologram.vector.armlab.session;
 
 import com.github.retrooper.packetevents.PacketEvents;
 import com.github.retrooper.packetevents.protocol.component.ComponentTypes;
-import com.github.retrooper.packetevents.protocol.player.User;
 import org.bukkit.GameMode;
-import org.bukkit.SoundCategory;
 import org.bukkit.entity.Player;
 import org.bukkit.event.Event;
 import org.bukkit.event.EventHandler;
 import org.bukkit.event.EventPriority;
+import org.bukkit.event.HandlerList;
 import org.bukkit.event.Listener;
-import org.bukkit.event.block.Action;
 import org.bukkit.event.entity.EntityDamageByEntityEvent;
-import org.bukkit.event.player.PlayerAnimationEvent;
-import org.bukkit.event.player.PlayerAnimationType;
-import org.bukkit.event.player.PlayerChangedWorldEvent;
-import org.bukkit.event.player.PlayerInteractAtEntityEvent;
-import org.bukkit.event.player.PlayerInteractEntityEvent;
-import org.bukkit.event.player.PlayerInteractEvent;
-import org.bukkit.event.player.PlayerItemConsumeEvent;
-import org.bukkit.event.player.PlayerItemHeldEvent;
-import org.bukkit.event.player.PlayerJoinEvent;
-import org.bukkit.event.player.PlayerQuitEvent;
-import org.bukkit.event.player.PlayerRespawnEvent;
-import org.bukkit.event.player.PlayerSwapHandItemsEvent;
-import org.bukkit.event.player.PlayerToggleSneakEvent;
-import org.bukkit.inventory.EquipmentSlot;
+import org.bukkit.event.entity.PlayerDeathEvent;
+import org.bukkit.event.inventory.InventoryOpenEvent;
+import org.bukkit.event.inventory.InventoryType;
+import org.bukkit.event.player.*;
 import org.bukkit.inventory.ItemStack;
 import org.bukkit.inventory.MainHand;
 import org.bukkit.plugin.java.JavaPlugin;
-import top.mrxiaom.hologram.vector.displays.api.IRunTask;
-import top.mrxiaom.hologram.vector.armlab.animation.ArmPose;
-import top.mrxiaom.hologram.vector.armlab.animation.RifleMotion;
-import top.mrxiaom.hologram.vector.armlab.animation.RiflePose;
+import top.mrxiaom.hologram.vector.armlab.action.ArmAction;
+import top.mrxiaom.hologram.vector.armlab.action.ArmActionContext;
+import top.mrxiaom.hologram.vector.armlab.action.ArmActionProvider;
+import top.mrxiaom.hologram.vector.armlab.action.ArmActionProvider.Trigger;
 import top.mrxiaom.hologram.vector.armlab.display.ArmDisplay;
-import top.mrxiaom.hologram.vector.armlab.display.RifleZoom;
 import top.mrxiaom.hologram.vector.armlab.item.ArmBlocker;
 import top.mrxiaom.hologram.vector.armlab.scheduler.PlayerTasks;
-import top.mrxiaom.hologram.vector.armlab.skin.ArmPixels;
+import top.mrxiaom.hologram.vector.armlab.skin.ArmPixels.Side;
 import top.mrxiaom.hologram.vector.armlab.skin.ArmSkin;
+import top.mrxiaom.hologram.vector.displays.api.IRunTask;
 
 import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
 import java.util.function.Function;
 import java.util.logging.Level;
 
-/** 管理每位观看者的预览状态、游戏输入和展示生命周期，不读取配置或下载皮肤。 */
+/** 每个玩家一条区域任务、一个活动展示。选择动作、输入和终止都在同一实例锁下。 */
 public final class ArmSessions implements Listener, AutoCloseable {
-    // 原版非持用物品每 4 个客户端 tick 重试；至少保留一刻，避免续期与计时任务同刻时退回腰射。
-    static final int AIM_TIMEOUT_TICKS = 5;
-    // 收起必须比拿出更快，给原版下一件物品的抬手留出时间。
-    private static final int DRAW_DELAY = 3;
-    private static final int RETRY_DELAY = 20;
-
     private final JavaPlugin plugin;
     private final PlayerTasks tasks;
-    private final Function<Player, ArmSkin> playerSkin;
-    private final RifleZoom rifleZoom = new RifleZoom();
-    // Folia 上不同玩家的区域线程可以同时进入。包内对会话的修改统一在此实例锁下。
+    private final Function<Player, ArmSkin> skins;
+    private final Map<String, ArmActionProvider> providers = new LinkedHashMap<>();
     private final Map<UUID, View> viewers = new HashMap<>();
     private boolean closed;
 
-    public ArmSessions(JavaPlugin plugin, PlayerTasks tasks, Function<Player, ArmSkin> playerSkin) {
-        this.plugin = plugin;
-        this.tasks = tasks;
-        this.playerSkin = playerSkin;
-    }
-
     private static final class View {
         final Player player;
-        ArmDisplay display;
-        ArmSkin skin;
-        boolean followsPlayerSkin;
-        ArmPixels.Side side;
-        RifleMotion rifle;
-        User zoomUser;
-        boolean toggleAim;
-        boolean aimLatched;
-        int aimPulseTicks;
-        int stowTicks;
-        int drawDelay;
-        boolean drawPending;
-        boolean rifleHidden;
-        int retryDelay;
         IRunTask task;
-        List<ArmPose.Keyframe> motion = List.of();
-        int frameIndex;
-        int frameTicks;
+        Active active;
+        ItemStack hidden;
+        int retry;
+        int equipDelay;
+        // 显式选择的方向和诊断皮肤保留到下一次选择、隐藏或重置。
+        Selection selection;
 
-        View(Player player) {
-            this.player = player;
+        View(Player player) { this.player = player; }
+    }
+
+    private record Selection(ArmActionProvider provider, Side side, ArmSkin fixedSkin) { }
+
+    private static final class Active {
+        final Selection selection;
+        final ArmActionContext context;
+        final ArmAction action;
+        final ItemStack original;
+        final int slot;
+        final MainHand hand;
+        ArmSkin skin;
+        int remaining;
+
+        Active(Selection selection, ArmActionContext context, ArmAction action) {
+            this.selection = selection;
+            this.context = context;
+            this.action = action;
+            original = context.heldItem();
+            slot = context.player().getInventory().getHeldItemSlot();
+            hand = context.player().getMainHand();
+            skin = context.skin();
+        }
+
+        boolean current(Player player) {
+            var inventory = player.getInventory();
+            return remaining == 0 && slot == inventory.getHeldItemSlot() && hand == player.getMainHand()
+                    && original.equals(inventory.getItemInMainHand());
         }
     }
 
-    public synchronized void hide(Player player) {
-        var view = viewOf(player);
-        if (view == null) return;
-        clearPreview(view);
-        // 拿着同一件演示道具时不立即重建；换走道具后解除隐藏。
-        view.rifleHidden = true;
+    public ArmSessions(JavaPlugin plugin, PlayerTasks tasks, Function<Player, ArmSkin> skins) {
+        this.plugin = plugin;
+        this.tasks = tasks;
+        this.skins = skins;
     }
 
-    public synchronized boolean swing(Player player) {
-        var view = viewOf(player);
-        if (closed || view == null || !readyToAnimate(view) || !canRender(player, view.rifle != null)) return false;
-        if (view.rifle != null) playRifleFeedback(view);
-        else playSwing(view);
-        return true;
-    }
-
-    public synchronized boolean setToggleAim(Player player, boolean toggle) {
-        var view = activeRifle(player);
-        if (view == null) return false;
-        if (view.toggleAim != toggle) {
-            view.toggleAim = toggle;
-            view.aimLatched = false;
-            view.aimPulseTicks = 0;
-            applyRifleFrame(view, riflePosture(view));
+    /** 在插件启用时注册，生命周期与本插件一致。 */
+    public synchronized void register(ArmActionProvider provider) {
+        if (closed) throw new IllegalStateException("会话已关闭");
+        String id = provider.id();
+        if (id == null || id.isBlank() || providers.putIfAbsent(id, provider) != null) {
+            throw new IllegalArgumentException("空或重复的动作 ID：" + id);
         }
-        return true;
+        if (provider instanceof Listener listener) plugin.getServer().getPluginManager().registerEvents(listener, plugin);
     }
 
-    public synchronized void show(Player player, boolean rifle, ArmPixels.Side side, ArmSkin skin, boolean followsSkin) {
-        if (closed) return;
-        try {
-            String blocked = previewBlocked(player, rifle);
-            if (blocked != null) {
-                player.sendMessage(blocked);
-                return;
-            }
-        } catch (RuntimeException e) {
-            player.sendMessage("无法读取手中道具的物品组件，请检查服务端日志。无需重复领取。");
-            plugin.getLogger().log(Level.WARNING, "无法识别手臂演示道具", e);
-            return;
-        }
-        var view = watchPlayer(player);
-        view.rifleHidden = false;
-        startPreview(view, rifle, side, skin, followsSkin);
+    public synchronized List<ArmActionProvider> providers() { return List.copyOf(providers.values()); }
+
+    public synchronized void watch(Player player) {
+        if (closed || !player.isOnline()) return;
+        var id = player.getUniqueId();
+        var old = viewers.get(id);
+        if (old != null && old.player != player) discard(old, false);
+        var view = viewers.computeIfAbsent(id, ignored -> new View(player));
+        if (view.task == null) view.task = tasks.everyTick(player, () -> tick(view));
     }
 
     private View viewOf(Player player) {
@@ -146,121 +119,218 @@ public final class ArmSessions implements Listener, AutoCloseable {
         return view != null && view.player == player ? view : null;
     }
 
-    private void discardStaleView(Player player) {
-        var view = viewers.get(player.getUniqueId());
-        if (view != null && view.player != player) discardViewer(player.getUniqueId(), false);
+    public boolean start(Player player, String id) { return start(player, id, null, null); }
+
+    /** 空方向/皮肤表示跟随玩家；显式启动先校验再接管，失败不打断当前有效动作。 */
+    public synchronized boolean start(Player player, String id, Side side, ArmSkin fixedSkin) {
+        var provider = providers.get(id);
+        if (closed || provider == null || !player.isOnline()) return false;
+        watch(player);
+        var view = viewOf(player);
+        if (view == null) return false;
+        try {
+            var reason = blocked(player);
+            if (reason == null) reason = unsupportedReason();
+            if (reason != null) { player.sendMessage(reason); return false; }
+            var item = player.getInventory().getItemInMainHand();
+            if (!provider.matches(item)) return false;
+            var selection = new Selection(provider, side, fixedSkin);
+            if (!activate(view, selection, item, false)) return false;
+            view.selection = provider.trigger() == Trigger.SWAP ? null : selection;
+            return true;
+        } catch (RuntimeException e) {
+            failed(view, e);
+            return false;
+        }
     }
 
-    private View watchPlayer(Player player) {
-        discardStaleView(player);
-        var view = viewers.computeIfAbsent(player.getUniqueId(), key -> new View(player));
-        if (view.task == null) view.task = tasks.everyTick(player, () -> tick(view));
-        return view;
+    private boolean activate(View view, Selection choice, ItemStack item, boolean automatic) {
+        Player player = view.player;
+        if (choice.provider().trigger() == Trigger.SWAP && ready(view)
+                && view.active.selection.provider() == choice.provider()) return false;
+        String reason = choice.provider().blocked(player);
+        if (reason != null) {
+            if (!automatic) player.sendMessage(reason);
+            return false;
+        }
+        var side = choice.side() != null ? choice.side() : player.getMainHand() == MainHand.LEFT ? Side.LEFT : Side.RIGHT;
+        var skin = choice.fixedSkin() != null ? choice.fixedSkin() : skins.apply(player);
+        var context = new ArmActionContext(player, item, side, skin, new ArmDisplay(), automatic);
+        var action = choice.provider().create(context);
+        if (action == null) return false;
+        stop(view, true);
+        view.hidden = null;
+        view.retry = 0;
+        view.equipDelay = 0;
+        view.active = new Active(choice, context, action);
+        action.start();
+        return true;
     }
 
-    public synchronized void watch(Player player) {
-        if (!closed && player.isOnline()) watchPlayer(player);
+    private synchronized void tick(View view) {
+        var player = view.player;
+        if (closed || viewOf(player) != view) return;
+        if (!player.isOnline()) { discard(view, false); return; }
+        try {
+            if (view.equipDelay > 0) view.equipDelay--;
+            if (view.retry > 0 && --view.retry > 0) return;
+            var active = view.active;
+            if (active != null) {
+                if (blocked(player) != null) { stop(view, true); return; }
+                // 一旦进入收纳，旧姿势不能再当成可用状态；快速切回同一格也要重新生成。
+                if (active.remaining > 0) {
+                    if (--active.remaining > 0) return;
+                } else if (active.current(player)) {
+                    if (active.selection.fixedSkin() == null) {
+                        var latest = skins.apply(player);
+                        if (latest != active.skin) {
+                            active.action.skinChanged(latest);
+                            active.skin = latest;
+                        }
+                    }
+                    active.context.display().refreshAnchor(player);
+                    if (!active.action.tick() && view.active == active) {
+                        view.selection = null;
+                        stop(view, true);
+                    }
+                    return;
+                }
+                stop(view, true);
+            }
+            var item = player.getInventory().getItemInMainHand();
+            if (view.hidden != null && view.hidden.equals(item)) return;
+            view.hidden = null;
+            if (view.equipDelay > 0 || item.getType().isAir()) return;
+            var choice = view.selection;
+            if (choice == null || !choice.provider().matches(item)) {
+                choice = match(Trigger.HELD, item);
+            }
+            if (choice == null || blocked(player) != null) return;
+            if (unsupportedReason() != null) { view.retry = 20; return; }
+            if (activate(view, choice, item, true)) view.selection = choice;
+            else view.retry = 20;
+        } catch (RuntimeException e) { failed(view, e); }
     }
+
+    private Selection match(Trigger trigger, ItemStack item) {
+        for (var provider : providers.values()) {
+            if (provider.trigger() == trigger && provider.matches(item)) return new Selection(provider, null, null);
+        }
+        return null;
+    }
+
+    public synchronized void hide(Player player) {
+        var view = viewOf(player);
+        if (view == null) return;
+        reset(view);
+        view.hidden = player.getInventory().getItemInMainHand().clone();
+    }
+
+    public synchronized boolean swing(Player player) {
+        var view = viewOf(player);
+        if (!ready(view)) return false;
+        try { return view.active.action.swing(); }
+        catch (RuntimeException e) { failed(view, e); return false; }
+    }
+
+    /** 让提供器的命令访问对应的玩家实例，不需要另建静态玩家表。 */
+    public synchronized boolean withActive(Player player, ArmActionProvider provider,
+                                           java.util.function.Predicate<ArmAction> handler) {
+        var view = viewOf(player);
+        if (!ready(view) || view.active.selection.provider() != provider) return false;
+        try { return handler.test(view.active.action); }
+        catch (RuntimeException e) { failed(view, e); return false; }
+    }
+
+    private static boolean ready(View view) {
+        return view != null && view.active != null && view.active.current(view.player) && blocked(view.player) == null;
+    }
+
+    private synchronized void input(Player player, Event event) {
+        var view = viewOf(player);
+        if (!ready(view)) return;
+        try { view.active.action.input(event); }
+        catch (RuntimeException e) { failed(view, e); }
+    }
+
+    @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = true)
+    public synchronized void onSwap(PlayerSwapHandItemsEvent event) {
+        var player = event.getPlayer();
+        var view = viewOf(player);
+        if (view == null || blocked(player) != null) return;
+        if (ready(view)) { input(player, event); return; }
+        try {
+            var item = player.getInventory().getItemInMainHand();
+            var choice = match(Trigger.SWAP, item);
+            if (choice == null || unsupportedReason() != null) return;
+            if (activate(view, choice, item, false)) {
+                view.selection = null;
+                event.setCancelled(true);
+            }
+        } catch (RuntimeException e) { failed(view, e); }
+    }
+
+    @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
+    public synchronized void onHeld(PlayerItemHeldEvent event) {
+        var view = viewOf(event.getPlayer());
+        if (view == null || event.getNewSlot() == event.getPreviousSlot()) return;
+        view.hidden = null;
+        view.equipDelay = 3;
+        var active = view.active;
+        if (active == null || active.remaining > 0) return;
+        try {
+            active.remaining = active.action.stow();
+            if (active.remaining <= 0 && view.active == active) stop(view, true);
+        } catch (RuntimeException e) { failed(view, e); }
+    }
+
+    @EventHandler(priority = EventPriority.HIGHEST)
+    public void onInteract(PlayerInteractEvent event) { input(event.getPlayer(), event); }
+    @EventHandler(priority = EventPriority.HIGHEST)
+    public void onEntity(PlayerInteractEntityEvent event) { input(event.getPlayer(), event); }
+    @EventHandler(priority = EventPriority.HIGHEST)
+    public void onEntityAt(PlayerInteractAtEntityEvent event) { input(event.getPlayer(), event); }
+    @EventHandler(priority = EventPriority.HIGHEST)
+    public void onDamage(EntityDamageByEntityEvent event) {
+        if (event.getDamager() instanceof Player player) input(player, event);
+    }
+    @EventHandler(priority = EventPriority.MONITOR)
+    public void onSwing(PlayerAnimationEvent event) { input(event.getPlayer(), event); }
+    @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
+    public void onSneak(PlayerToggleSneakEvent event) { input(event.getPlayer(), event); }
 
     @EventHandler(priority = EventPriority.MONITOR)
-    public void onJoin(PlayerJoinEvent event) {
-        watch(event.getPlayer());
-    }
-
+    public void onJoin(PlayerJoinEvent event) { watch(event.getPlayer()); }
     @EventHandler
     public synchronized void onQuit(PlayerQuitEvent event) {
-        var player = event.getPlayer();
-        if (viewOf(player) != null) discardViewer(player.getUniqueId(), false);
+        var view = viewOf(event.getPlayer());
+        if (view != null) discard(view, false);
+    }
+    @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
+    public void onDrop(PlayerDropItemEvent event) { interrupt(event.getPlayer()); }
+    @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
+    public void onTeleport(PlayerTeleportEvent event) { interrupt(event.getPlayer()); }
+    @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
+    public void onInventory(InventoryOpenEvent event) {
+        if (event.getPlayer() instanceof Player player) interrupt(player);
+    }
+    @EventHandler(priority = EventPriority.MONITOR)
+    public void onDeath(PlayerDeathEvent event) { interrupt(event.getEntity()); }
+    @EventHandler
+    public void onRespawn(PlayerRespawnEvent event) { interrupt(event.getPlayer()); }
+    @EventHandler
+    public void onWorldChange(PlayerChangedWorldEvent event) { interrupt(event.getPlayer()); }
+
+    public synchronized void interrupt(Player player) {
+        var view = viewOf(player);
+        if (view != null && view.active != null) reset(view);
     }
 
-    private void startPreview(View view, boolean rifle, ArmPixels.Side side, ArmSkin skin, boolean followsSkin) {
-        var player = view.player;
-        try {
-            if ((view.rifle != null) != rifle) removeDisplay(view, true);
-            boolean changedSide = view.side != side;
-            if (rifle && (view.rifle == null || changedSide)) {
-                view.rifle = new RifleMotion(side);
-                var posture = riflePosture(view);
-                if (readyToAnimate(view) && !applyRifleFrame(view,
-                        posture != null ? posture : new RiflePose.Keyframe(view.rifle.idle(), 4))) return;
-            } else if (!rifle) view.rifle = null;
-            refreshSkin(view, skin, side);
-            view.side = side;
-            view.followsPlayerSkin = followsSkin;
-            if (view.display == null) {
-                view.drawDelay = 0;
-                spawnDisplay(view, false);
-            } else if (!rifle && changedSide) {
-                view.motion = List.of();
-                view.display.animate(player, new ArmPose.Keyframe(ArmPose.idle(side), 2));
-            }
-            player.sendMessage(rifle ? "双手演示已就绪：右键瞄准，左键上跳，F 换弹，Shift 护面。"
-                    : "第一人称手臂已就绪。");
-        } catch (RuntimeException e) {
-            previewError(view, e);
-        }
-    }
-
-    private void refreshSkin(View view, ArmSkin skin, ArmPixels.Side side) {
-        if (view.display != null) {
-            var primary = skin.arm(side);
-            if (!primary.equals(view.skin.arm(view.side))) view.display.recolor(view.player, primary);
-            if (view.rifle != null) {
-                var support = skin.arm(opposite(side));
-                if (!support.equals(view.skin.arm(opposite(view.side)))) view.display.recolor(view.player, 1, support);
-            }
-        }
-        view.skin = skin;
-    }
-
-    private static ArmPixels.Side opposite(ArmPixels.Side side) {
-        return side == ArmPixels.Side.RIGHT ? ArmPixels.Side.LEFT : ArmPixels.Side.RIGHT;
-    }
-
-    private static boolean canRender(Player player, boolean rifle) {
-        return previewBlocked(player, rifle) == null;
-    }
-
-    private static String previewBlocked(Player player, boolean rifle) {
-        if (player.getGameMode() == GameMode.SPECTATOR) return "旁观模式下无法启用第一人称手臂演示。";
-        if (player.isSleeping() || player.isDead()) return "请先起床或重生，再启用第一人称手臂演示。";
-        var inventory = player.getInventory();
-        // 副手地图会走原版专用手臂渲染分支；实验要求空副手，避免原版内容叠在展示臂上。
-        if (!inventory.getItemInOffHand().getType().isAir()) return "请清空副手后重试；不需要重新领取道具。";
-        var item = inventory.getItemInMainHand();
-        if (!rifle) return ArmBlocker.matches(item) ? null : "请在主手拿起 /varm give arm 发放的隐手纸张。";
-        if (ArmBlocker.isRifleControl(item)) return null;
-        return ArmBlocker.matchesRifle(item) ? "主手是可持用的旧版或定制道具。可用 /varm give rifle 升级原版实验道具。"
-                : "请把演示纸张拿到主手；没有时才需要用 /varm give rifle 领取。";
-    }
-
-    private static boolean holdsRifle(ItemStack item) {
-        return ArmBlocker.supportsRifleControl() && ArmBlocker.isRifleControl(item);
-    }
-
-    private void selectAutomaticRifle(View view) {
-        int delay = view.drawDelay;
-        removeDisplay(view, true);
-        view.drawDelay = delay;
-        view.side = view.player.getMainHand() == MainHand.LEFT ? ArmPixels.Side.LEFT : ArmPixels.Side.RIGHT;
-        view.rifle = new RifleMotion(view.side);
-        view.skin = playerSkin.apply(view.player);
-        view.followsPlayerSkin = true;
-    }
-
-    private static RiflePose.Keyframe riflePosture(View view) {
-        return riflePosture(view, view.player.isSneaking());
-    }
-
-    private static RiflePose.Keyframe riflePosture(View view, boolean sneaking) {
-        boolean aim = view.toggleAim ? view.aimLatched : view.aimPulseTicks > 0;
-        return view.rifle.posture(aim, sneaking);
-    }
-
-    private void aimPulse(View view) {
-        if (view.toggleAim && view.aimPulseTicks == 0) view.aimLatched = !view.aimLatched;
-        view.aimPulseTicks = AIM_TIMEOUT_TICKS;
-        if (readyToAnimate(view)) applyRifleFrame(view, riflePosture(view));
+    private static String blocked(Player player) {
+        if (player.isDead() || player.isSleeping() || player.getGameMode() == GameMode.SPECTATOR) return "当前状态无法展示手臂。";
+        if (!player.getInventory().getItemInOffHand().getType().isAir()) return "请清空副手后重试。";
+        var type = player.getOpenInventory().getType();
+        return type == InventoryType.CRAFTING || type == InventoryType.CREATIVE ? null : "请关闭容器后重试。";
     }
 
     public static String unsupportedReason() {
@@ -272,310 +342,49 @@ public final class ArmSessions implements Listener, AutoCloseable {
         return null;
     }
 
-    private void spawnDisplay(View view, boolean draw) {
-        view.display = new ArmDisplay(view.rifle != null);
-        if (view.rifle == null) {
-            view.display.spawn(view.player, view.skin.arm(view.side), view.side);
-        } else {
-            var start = draw ? RiflePose.stowed(view.side) : view.rifle.idle();
-            view.display.spawnRifle(view.player, view.skin.arm(view.side), view.skin.arm(opposite(view.side)), start);
-            if (draw) {
-                // Display 首次 tick 才建立起始 RenderState；不能跟生成包一起发抬起关键帧。
-                view.drawPending = true;
-                view.drawDelay = Math.max(view.drawDelay, 2);
-            }
+    private void failed(View view, RuntimeException error) {
+        reset(view);
+        view.retry = 20;
+        view.hidden = view.player.getInventory().getItemInMainHand().clone();
+        plugin.getLogger().log(Level.WARNING, "第一人称动作执行失败", error);
+        view.player.sendMessage("手臂显示失败，请检查服务端日志与 PacketEvents 版本。");
+    }
+
+    private void reset(View view) {
+        stop(view, true);
+        view.selection = null;
+        view.equipDelay = 0;
+        view.hidden = null;
+    }
+
+    private void stop(View view, boolean connected) {
+        var active = view.active;
+        if (active == null) return;
+        view.active = null;
+        try { active.action.stop(connected); }
+        catch (RuntimeException e) { plugin.getLogger().log(Level.WARNING, "清理动作状态失败", e); }
+        finally {
+            try { active.context.display().remove(view.player, connected); }
+            catch (RuntimeException e) { plugin.getLogger().log(Level.FINE, "移除展示失败", e); }
         }
     }
 
-    private void drawRifle(View view) {
-        view.stowTicks = 0;
-        view.drawPending = false;
-        riflePosture(view);
-        applyRifleFrame(view, new RiflePose.Keyframe(view.rifle.idle(), RifleMotion.DRAW_TICKS));
-    }
-
-    private synchronized void tick(View view) {
-        Player player = view.player;
-        if (closed || viewers.get(player.getUniqueId()) != view) return;
-        if (!player.isOnline()) {
-            discardViewer(player.getUniqueId(), false);
-            return;
-        }
-        if (view.retryDelay > 0 && --view.retryDelay > 0) return;
-        try {
-            if (view.aimPulseTicks > 0) --view.aimPulseTicks;
-            if (view.drawDelay > 0) --view.drawDelay;
-            // 读取实际主手，而非仅靠快捷栏事件：进服时已拿着、拾取、拖入或插件修改物品均生效。
-            var inventory = player.getInventory();
-            var item = inventory.getItemInMainHand();
-            boolean rifleHeld = holdsRifle(item);
-            if (!rifleHeld) view.rifleHidden = false;
-            if (view.side == null && (!rifleHeld || view.rifleHidden)) return;
-            boolean canHold = !player.isDead() && !player.isSleeping() && player.getGameMode() != GameMode.SPECTATOR;
-            boolean offHandEmpty = inventory.getItemInOffHand().getType().isAir();
-            if (rifleHeld && !view.rifleHidden && view.rifle == null && canHold && offHandEmpty) {
-                if (unsupportedReason() == null) selectAutomaticRifle(view);
-                else if (view.side == null) view.retryDelay = RETRY_DELAY;
-            }
-            if (view.side == null) return;
-            boolean available = canHold && offHandEmpty && (view.rifle != null ? rifleHeld : ArmBlocker.matches(item));
-            if (available && view.followsPlayerSkin) {
-                var current = playerSkin.apply(player);
-                if (current != view.skin) refreshSkin(view, current, view.side);
-            }
-            if (view.stowTicks > 0) {
-                if (available) {
-                    if (view.drawDelay == 0) {
-                        view.display.refreshAnchor(player);
-                        drawRifle(view);
-                    }
-                } else if (!canHold || --view.stowTicks == 0) removeDisplay(view, true);
-            } else if (!available) {
-                if (view.display != null) removeDisplay(view, true);
-            } else if (view.display == null) {
-                if (view.drawDelay == 0) spawnDisplay(view, view.rifle != null);
-            } else {
-                view.display.refreshAnchor(player);
-                if (view.drawPending) {
-                    if (view.drawDelay == 0) drawRifle(view);
-                } else if (view.rifle != null) {
-                    var posture = riflePosture(view);
-                    applyRifleFrame(view, posture != null ? posture : view.rifle.tick());
-                } else if (!view.motion.isEmpty() && --view.frameTicks <= 0) nextFrame(view);
-            }
-        } catch (RuntimeException e) {
-            previewError(view, e);
-        }
-    }
-
-    private void previewError(View view, RuntimeException error) {
-        clearPreview(view);
-        view.rifleHidden = true;
-        view.retryDelay = RETRY_DELAY;
-        plugin.getLogger().log(Level.WARNING, "发送手臂展示包失败", error);
-        view.player.sendMessage("手臂显示失败，请检查服务端日志与 PacketEvents 版本");
-    }
-
-    private void playSwing(View view) {
-        if (!view.motion.isEmpty()) return; // 不叠加客户端发来的连续挥手；当前动作完成后再接下一次。
-        try {
-            view.motion = ArmPose.swing(view.side);
-            view.frameIndex = 0;
-            nextFrame(view);
-        } catch (RuntimeException e) {
-            previewError(view, e);
-        }
-    }
-
-    private void nextFrame(View view) {
-        if (view.frameIndex >= view.motion.size()) {
-            view.motion = List.of();
-            return;
-        }
-        var frame = view.motion.get(view.frameIndex++);
-        view.display.animate(view.player, frame);
-        view.frameTicks = frame.ticks();
-    }
-
-    @EventHandler(priority = EventPriority.MONITOR)
-    public synchronized void onSwing(PlayerAnimationEvent event) {
-        if (event.getAnimationType() != PlayerAnimationType.ARM_SWING) return;
-        Player player = event.getPlayer();
-        View view = viewOf(player);
-        if (!closed && view != null && readyToAnimate(view) && canRender(player, view.rifle != null)) {
-            // 展示只消费左键意图，不依赖服务端最后是否允许原版挥手。
-            if (view.rifle != null) playRifleFeedback(view);
-            else if (!event.isCancelled()) playSwing(view);
-        }
-    }
-
-    private static boolean readyToAnimate(View view) {
-        return view.display != null && view.stowTicks == 0 && !view.drawPending;
-    }
-
-    private View equippedRifle(Player player) {
-        View view = viewOf(player);
-        return !closed && view != null && view.rifle != null && canRender(player, true) ? view : null;
-    }
-
-    private View activeRifle(Player player) {
-        var view = equippedRifle(player);
-        return view != null && readyToAnimate(view) ? view : null;
-    }
-
-    private void playRifleFeedback(View view) {
-        if (!view.rifle.canRecoil()) return; // 左键和挥手可能是同一次输入。
-        // 复制示例时，可在这里检查本次是否允许触发；直接返回会同时跳过上跳和音效。
-        if (!applyRifleFrame(view, view.rifle.recoil())) return;
-        var origin = view.player.getEyeLocation();
-        origin.add(origin.getDirection()); // 按视线方向从眼前一格播放，仅本人听到。
-        view.player.playSound(origin, "minecraft:entity.zombie.attack_wooden_door", SoundCategory.PLAYERS, 1.8f, 2.0f);
-    }
-
-    private boolean applyRifleFrame(View view, RiflePose.Keyframe frame) {
-        try {
-            if (frame != null) view.display.animateRifle(view.player, frame);
-            if (view.rifle.zooming()) {
-                if (view.zoomUser == null) view.zoomUser = rifleZoom.enter(view.player);
-            } else clearZoom(view, true);
-            return true;
-        } catch (RuntimeException e) {
-            previewError(view, e);
-            return false;
-        }
-    }
-
-    private void clearZoom(View view, boolean connected) {
-        var user = view.zoomUser;
-        view.zoomUser = null;
-        if (user != null) rifleZoom.leave(user, connected);
-    }
-
-    @EventHandler(priority = EventPriority.HIGHEST)
-    public synchronized void onRifleClick(PlayerInteractEvent event) {
-        var view = equippedRifle(event.getPlayer());
-        if (view == null) return;
-        switch (event.getAction()) {
-            case RIGHT_CLICK_AIR, RIGHT_CLICK_BLOCK -> {
-                event.setUseInteractedBlock(Event.Result.DENY);
-                event.setUseItemInHand(Event.Result.DENY);
-                if (event.getHand() == EquipmentSlot.HAND) aimPulse(view);
-            }
-            case LEFT_CLICK_AIR, LEFT_CLICK_BLOCK -> {
-                if (event.getAction() == Action.LEFT_CLICK_BLOCK) event.setCancelled(true);
-                // 非实体点击通常先触发交互事件、后触发挥手；动作队列会吃掉同一次的第二个事件。
-                if (event.getHand() == EquipmentSlot.HAND && readyToAnimate(view)) playRifleFeedback(view);
-            }
-            default -> { }
-        }
-    }
-
-    @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
-    public synchronized void onRifleSneak(PlayerToggleSneakEvent event) {
-        if (event.isCancelled()) return;
-        var view = activeRifle(event.getPlayer());
-        // 事件发生时实体可能仍是上一姿态；用事件的新输入，不触碰独立的眼锚补偿。
-        if (view != null) applyRifleFrame(view, riflePosture(view, event.isSneaking()));
-    }
-
-    @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
-    public synchronized void onRifleHeld(PlayerItemHeldEvent event) {
-        var player = event.getPlayer();
-        var view = viewOf(player);
-        if (closed || view == null || event.isCancelled() || event.getNewSlot() == event.getPreviousSlot()) return;
-        var inventory = player.getInventory();
-        try {
-            if (holdsRifle(inventory.getItem(event.getNewSlot()))) {
-                // 客户端先放下上一件原版物品，等到换手动画的低点附近才抬起展示套件。
-                if (view.rifle == null || !readyToAnimate(view)) view.drawDelay = DRAW_DELAY;
-            } else {
-                view.rifleHidden = false;
-                view.drawDelay = 0;
-                if (view.rifle == null) return;
-                view.aimPulseTicks = 0;
-                view.aimLatched = false;
-                if (view.drawPending) {
-                    removeDisplay(view, true);
-                } else if (readyToAnimate(view)) {
-                    view.rifle.stop();
-                    view.stowTicks = RifleMotion.STOW_TICKS + 1;
-                    applyRifleFrame(view, new RiflePose.Keyframe(RiflePose.stowed(view.side), RifleMotion.STOW_TICKS));
-                }
-            }
-        } catch (RuntimeException e) {
-            previewError(view, e);
-        }
-    }
-
-    @EventHandler(priority = EventPriority.HIGHEST)
-    public synchronized void onRifleSwap(PlayerSwapHandItemsEvent event) {
-        var view = equippedRifle(event.getPlayer());
-        if (view == null) return;
-        event.setCancelled(true);
-        if (readyToAnimate(view)) applyRifleFrame(view, view.rifle.reload());
-    }
-
-    @EventHandler(priority = EventPriority.HIGHEST)
-    public synchronized void onRifleInteractEntity(PlayerInteractEntityEvent event) {
-        var view = equippedRifle(event.getPlayer());
-        if (view == null) return;
-        event.setCancelled(true);
-        if (event.getHand() == EquipmentSlot.HAND) aimPulse(view);
-    }
-
-    @EventHandler(priority = EventPriority.HIGHEST)
-    public void onRifleInteractAtEntity(PlayerInteractAtEntityEvent event) {
-        onRifleInteractEntity(event);
-    }
-
-    @EventHandler(priority = EventPriority.HIGHEST)
-    public synchronized void onRifleDamage(EntityDamageByEntityEvent event) {
-        if (event.getDamager() instanceof Player player && equippedRifle(player) != null) event.setCancelled(true);
-    }
-
-    @EventHandler(priority = EventPriority.HIGHEST)
-    public void onRifleConsume(PlayerItemConsumeEvent event) {
-        if (ArmBlocker.supported() && ArmBlocker.matchesRifle(event.getItem())) event.setCancelled(true);
-    }
-
-    private void removeDisplay(View view, boolean sendDestroy) {
-        ArmDisplay display = view.display;
-        view.display = null;
-        view.stowTicks = 0;
-        view.drawDelay = 0;
-        view.drawPending = false;
-        view.motion = List.of();
-        view.aimPulseTicks = 0;
-        view.aimLatched = false;
-        if (view.rifle != null) view.rifle.stop();
-        try {
-            clearZoom(view, sendDestroy && view.player.isOnline());
-        } catch (RuntimeException e) {
-            plugin.getLogger().log(Level.FINE, "恢复客户端视野失败（连接可能已断开）", e);
-        }
-        if (display != null) {
-            try {
-                display.remove(view.player, sendDestroy);
-            } catch (RuntimeException e) {
-                plugin.getLogger().log(Level.FINE, "移除客户端手臂预览失败（连接可能已断开）", e);
-            }
-        }
-    }
-
-    private void discardViewer(UUID uuid, boolean sendDestroy) {
-        View view = viewers.remove(uuid);
-        if (view != null) {
-            if (view.task != null) view.task.cancel();
-            removeDisplay(view, sendDestroy);
-        }
-    }
-
-    private void clearPreview(View view) {
-        removeDisplay(view, true);
-        view.side = null;
-        view.skin = null;
-        view.rifle = null;
-        view.followsPlayerSkin = false;
-        view.toggleAim = false;
-    }
-
-    @EventHandler
-    public synchronized void onWorldChange(PlayerChangedWorldEvent event) {
-        var view = viewOf(event.getPlayer());
-        if (view != null) clearPreview(view);
-    }
-
-    @EventHandler
-    public synchronized void onRespawn(PlayerRespawnEvent event) {
-        var view = viewOf(event.getPlayer());
-        if (view != null) clearPreview(view);
+    private void discard(View view, boolean connected) {
+        viewers.remove(view.player.getUniqueId(), view);
+        if (view.task != null) view.task.cancel();
+        stop(view, connected);
     }
 
     @Override
     public synchronized void close() {
         if (closed) return;
         closed = true;
-        for (UUID uuid : List.copyOf(viewers.keySet())) discardViewer(uuid, true);
-        rifleZoom.close();
+        for (var view : List.copyOf(viewers.values())) discard(view, view.player.isOnline());
+        for (var provider : providers.values()) {
+            if (provider instanceof Listener listener) HandlerList.unregisterAll(listener);
+            try { provider.close(); }
+            catch (RuntimeException e) { plugin.getLogger().log(Level.WARNING, "关闭动作失败：" + provider.id(), e); }
+        }
+        providers.clear();
     }
 }
